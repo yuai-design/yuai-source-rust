@@ -51,7 +51,9 @@ struct SpecParam {
 enum TypeRef {
     Primitive { name: String },
     Schema { name: String },
+    Enum { name: String },
     List { item: Box<TypeRef> },
+    Map { key: Box<TypeRef>, value: Box<TypeRef> },
     Option { item: Box<TypeRef> },
     Result { ok: Box<TypeRef> },
 }
@@ -63,11 +65,16 @@ fn map_type(t: &TypeRef) -> String {
             "Int" => "i64".into(),
             "Float" => "f64".into(),
             "Bool" => "bool".into(),
+            "Bytes" => "Vec<u8>".into(),
+            "Handle" | "Any" => "serde_json::Value".into(),
             "Unit" => "()".into(),
             other => other.into(),
         },
-        TypeRef::Schema { name } => name.clone(),
+        TypeRef::Schema { name } | TypeRef::Enum { name } => name.clone(),
         TypeRef::List { item } => format!("Vec<{}>", map_type(item)),
+        TypeRef::Map { key, value } => {
+            format!("std::collections::BTreeMap<{}, {}>", map_type(key), map_type(value))
+        }
         TypeRef::Option { item } => format!("Option<{}>", map_type(item)),
         TypeRef::Result { ok } => map_type(ok),
     }

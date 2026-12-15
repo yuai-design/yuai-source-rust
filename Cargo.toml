@@ -2,13 +2,18 @@
 name = "yuai-source-rust"
 version = "0.1.0"
 edition = "2021"
-description = "Rust typed source provider codegen plugin for Yuai ContractSpec JSON"
+description = "Pure Rust source runtime host and typed ContractSpec codegen plugin for Yuai (zero UI toolkit dependencies)"
 license = "MIT"
+
+[lib]
+name = "yuai_source_rust"
+path = "src/lib.rs"
 
 [[bin]]
 name = "yuai-codegen-rust"
 path = "src/main.rs"
 
 [dependencies]
+yuai = { path = "../yuai" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
