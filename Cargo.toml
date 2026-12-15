@@ -1,5 +1,5 @@
 [package]
-name = "yuai-rust"
+name = "yuai-source-rust"
 version = "0.1.0"
 edition = "2021"
 description = "Rust typed source provider codegen plugin for Yuai ContractSpec JSON"
