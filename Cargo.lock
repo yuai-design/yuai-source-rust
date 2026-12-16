@@ -394,12 +394,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "yuai-bridge"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "yuai",
+]
+
+[[package]]
 name = "yuai-source-rust"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "yuai",
+ "yuai-bridge",
 ]
 
 [[package]]

@@ -6,6 +6,10 @@ pub use yuai::protocol::{
 };
 pub use yuai::value::Value;
 pub use yuai::vm::{RenderStats, Vm};
+pub use yuai_bridge::{
+    BridgeBatchRequest, BridgeBatchResponse, BridgeRequest, BridgeResponse, HandoffEnvelope,
+    HandoffMode, WIRE_VERSION,
+};
 
 pub type QueryFn = Box<dyn Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync>;
 pub type CommandFn = Box<dyn Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync>;
@@ -136,6 +140,22 @@ impl YuaiHost {
         self.vm.snapshot().map_err(|e| e.to_string())
     }
 
+    /// Snapshot the live VM, sign it with `secret`, and return a `yuai-wire/v1` `HandoffEnvelope`.
+    pub fn handoff(
+        &self,
+        secret: &[u8],
+        bundle_url: impl Into<String>,
+        bridge_url: impl Into<String>,
+        mode: HandoffMode,
+    ) -> Result<HandoffEnvelope, String> {
+        HandoffEnvelope::from_vm(&self.vm, secret, bundle_url, bridge_url, mode)
+    }
+
+    /// Execute an incoming `yuai-wire/v1` Source Bridge batch against this host's registered sources.
+    pub fn handle_bridge_batch(&self, batch: &BridgeBatchRequest) -> BridgeBatchResponse {
+        handle_bridge_requests(&self.sources, &batch.requests)
+    }
+
     fn resolve_batch(&mut self, initial: OutputBatch) -> OutputBatch {
         let mut combined = OutputBatch::default();
         let mut current = initial;
@@ -233,5 +253,213 @@ impl YuaiHost {
         }
 
         combined
+    }
+}
+
+/// Execute a slice of `yuai-wire/v1` `BridgeRequest` items against registered `SourceBinding`s.
+pub fn handle_bridge_requests(
+    sources: &BTreeMap<String, SourceBinding>,
+    requests: &[BridgeRequest],
+) -> BridgeBatchResponse {
+    let mut responses = Vec::with_capacity(requests.len());
+
+    for req in requests {
+        match req {
+            BridgeRequest::Subscribe {
+                demand_id,
+                source,
+                query,
+                args,
+            }
+            | BridgeRequest::Refresh {
+                demand_id,
+                source,
+                query,
+                args,
+            } => {
+                let val_args: BTreeMap<String, Value> = args
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::from_json(v)))
+                    .collect();
+                let handler = sources
+                    .get(source)
+                    .and_then(|s| s.queries.get(query).or_else(|| s.streams.get(query)));
+                let (ok, value) = match handler {
+                    Some(h) => match h(&val_args) {
+                        Ok(v) => (true, v.to_json()),
+                        Err(e) => (false, serde_json::Value::String(e)),
+                    },
+                    None => (
+                        false,
+                        serde_json::Value::String(format!("Unbound query {source}.{query}")),
+                    ),
+                };
+                responses.push(BridgeResponse::DataResult {
+                    demand_id: demand_id.clone(),
+                    ok,
+                    value,
+                });
+            }
+            BridgeRequest::Unsubscribe { .. } => {}
+            BridgeRequest::Command {
+                command_id,
+                source,
+                command,
+                args,
+            } => {
+                let val_args: BTreeMap<String, Value> = args
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::from_json(v)))
+                    .collect();
+                let handler = sources.get(source).and_then(|s| s.commands.get(command));
+                let (ok, value) = match handler {
+                    Some(h) => match h(&val_args) {
+                        Ok(v) => (true, v.to_json()),
+                        Err(e) => (false, serde_json::Value::String(e)),
+                    },
+                    None => (
+                        false,
+                        serde_json::Value::String(format!("Unbound command {source}.{command}")),
+                    ),
+                };
+                responses.push(BridgeResponse::CommandResult {
+                    command_id: *command_id,
+                    ok,
+                    value,
+                });
+            }
+        }
+    }
+
+    BridgeBatchResponse { responses }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn handoff_and_bridge_batch_roundtrip() {
+        let src = r##"
+source Greeter {
+  query greeting(name: String) : String
+  command rename(next: String) : Result(String, String) invalidates [greeting]
+}
+
+component Main {
+  signal greeting => Greeter.greeting(name: "World")
+  signal rename = Greeter.rename
+
+  render {
+    <Column>
+      {when greeting {
+        Pending => <Text>"loading"</Text>
+        Ready(msg) => <Text>"#{msg}"</Text>
+      }}
+      <Button onClick={rename(next: "Yuai")}>"Rename"</Button>
+    </Column>
+  }
+}
+"##;
+        let bundle = yuai::compile(src).expect("compile");
+        let prefix = Arc::new(Mutex::new("Hello".to_string()));
+        let p_q = Arc::clone(&prefix);
+        let p_c = Arc::clone(&prefix);
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "Greeter".to_string(),
+            SourceBinding::new()
+                .query("greeting", move |args| {
+                    let name = match args.get("name") {
+                        Some(Value::String(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    Ok(Value::String(format!("{} {}", p_q.lock().unwrap(), name)))
+                })
+                .command("rename", move |args| {
+                    let next = match args.get("next") {
+                        Some(Value::String(s)) => s.clone(),
+                        _ => String::new(),
+                    };
+                    *p_c.lock().unwrap() = format!("Hi {next}");
+                    Ok(Value::String(format!("renamed:{next}")))
+                }),
+        );
+
+        let host = YuaiHost::new(bundle.clone(), Route::default(), Target::default(), sources);
+        let secret = b"rust-host-secret";
+        let envelope = host
+            .handoff(secret, "/assets/app.ybc", "/_yuai/bridge", HandoffMode::Hydrate)
+            .expect("handoff");
+
+        assert_eq!(envelope.version, WIRE_VERSION);
+        assert_eq!(envelope.bundle_url, "/assets/app.ybc");
+        assert_eq!(envelope.bridge_url, "/_yuai/bridge");
+        assert_eq!(envelope.mode, HandoffMode::Hydrate);
+
+        // Verify signed restore (server) and client restore
+        let _verified_vm = envelope.restore_vm(bundle.clone(), secret).expect("restore_vm");
+        let _client_vm = envelope.restore_vm_client(bundle).expect("restore_vm_client");
+
+        // Exercise Source Bridge batch
+        let mut q_args = BTreeMap::new();
+        q_args.insert("name".to_string(), serde_json::json!("World"));
+        let mut c_args = BTreeMap::new();
+        c_args.insert("next".to_string(), serde_json::json!("Yuai"));
+
+        let req = BridgeBatchRequest {
+            requests: vec![
+                BridgeRequest::Subscribe {
+                    demand_id: "d1".into(),
+                    source: "Greeter".into(),
+                    query: "greeting".into(),
+                    args: q_args.clone(),
+                },
+                BridgeRequest::Command {
+                    command_id: 7,
+                    source: "Greeter".into(),
+                    command: "rename".into(),
+                    args: c_args,
+                },
+                BridgeRequest::Refresh {
+                    demand_id: "d1".into(),
+                    source: "Greeter".into(),
+                    query: "greeting".into(),
+                    args: q_args,
+                },
+                BridgeRequest::Unsubscribe {
+                    demand_id: "d1".into(),
+                },
+            ],
+        };
+
+        let res = host.handle_bridge_batch(&req);
+        assert_eq!(res.responses.len(), 3);
+        assert_eq!(
+            res.responses[0],
+            BridgeResponse::DataResult {
+                demand_id: "d1".into(),
+                ok: true,
+                value: serde_json::json!("Hello World"),
+            }
+        );
+        assert_eq!(
+            res.responses[1],
+            BridgeResponse::CommandResult {
+                command_id: 7,
+                ok: true,
+                value: serde_json::json!("renamed:Yuai"),
+            }
+        );
+        assert_eq!(
+            res.responses[2],
+            BridgeResponse::DataResult {
+                demand_id: "d1".into(),
+                ok: true,
+                value: serde_json::json!("Hi Yuai World"),
+            }
+        );
     }
 }
