@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout yuai-source-rust
+        uses: actions/checkout@v4
+        with:
+          path: yuai-source-rust
+
+      - name: Checkout yuai
+        uses: actions/checkout@v4
+        with:
+          repository: yuai-design/yuai
+          path: yuai
+
+      - name: Checkout yuai-bridge
+        uses: actions/checkout@v4
+        with:
+          repository: yuai-design/yuai-bridge
+          path: yuai-bridge
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run smoke tests
+        run: cargo test --manifest-path yuai-source-rust/Cargo.toml
