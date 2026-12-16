@@ -8,7 +8,7 @@ pub use yuai::value::Value;
 pub use yuai::vm::{RenderStats, Vm};
 pub use yuai_bridge::{
     BridgeBatchRequest, BridgeBatchResponse, BridgeRequest, BridgeResponse, HandoffEnvelope,
-    HandoffMode, WIRE_VERSION,
+    HandoffMode, StreamHub, WIRE_VERSION,
 };
 
 pub type QueryFn = Box<dyn Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync>;
@@ -118,6 +118,26 @@ impl YuaiHost {
             op,
             value,
         })
+    }
+
+    /// Push a `StreamDelta` to both the local VM and a `StreamHub`, returning `(OutputBatch, delivered_clients)`.
+    pub fn push_stream_delta_to_hub(
+        &mut self,
+        hub: &StreamHub,
+        demand_id: impl Into<String>,
+        op: StreamDeliveryOp,
+        value: Value,
+    ) -> (OutputBatch, usize) {
+        let demand_id = demand_id.into();
+        let json_val = value.to_json();
+        let batch = self.push_stream_delta(demand_id.clone(), op, value);
+        let delivered = hub.push_stream_delta(demand_id, op, json_val);
+        (batch, delivered)
+    }
+
+    /// Broadcast an `Invalidate` event for `demands` to all clients subscribed to `hub`.
+    pub fn invalidate(&self, hub: &StreamHub, demands: Vec<String>) -> usize {
+        hub.invalidate(demands)
     }
 
     pub fn set_target(&mut self, target: Target) -> OutputBatch {
@@ -459,6 +479,66 @@ component Main {
                 demand_id: "d1".into(),
                 ok: true,
                 value: serde_json::json!("Hi Yuai World"),
+            }
+        );
+    }
+
+    #[test]
+    fn stream_hub_push_and_invalidate() {
+        let src = r##"
+source Feed {
+  stream items() : List(String)
+}
+
+component Main {
+  signal items => Feed.items()
+
+  render {
+    <Column>
+      {when items {
+        Pending => <Text>"loading"</Text>
+        Ready(xs) => <Text>"count:#{xs.length()}"</Text>
+      }}
+    </Column>
+  }
+}
+"##;
+        let bundle = yuai::compile(src).expect("compile");
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "Feed".to_string(),
+            SourceBinding::new().stream("items", |_| Ok(Value::List(vec![Value::String("a".into())]))),
+        );
+        let mut host = YuaiHost::new(bundle, Route::default(), Target::default(), sources);
+        let hub = StreamHub::new();
+        let (_id, rx) = hub.register_client();
+
+        let (_batch, delivered) = host.push_stream_delta_to_hub(
+            &hub,
+            "d_items",
+            StreamDeliveryOp::Append,
+            Value::String("b".into()),
+        );
+        assert_eq!(delivered, 1);
+
+        let delta = rx.try_recv().expect("delta");
+        assert!(delta.to_sse_frame().starts_with("event: yuai\ndata: "));
+        assert_eq!(
+            delta,
+            BridgeResponse::StreamDelta {
+                demand_id: "d_items".into(),
+                op: StreamDeliveryOp::Append,
+                value: serde_json::json!("b"),
+            }
+        );
+
+        let inv_delivered = host.invalidate(&hub, vec!["d_items".into()]);
+        assert_eq!(inv_delivered, 1);
+        let inv = rx.try_recv().expect("invalidate");
+        assert_eq!(
+            inv,
+            BridgeResponse::Invalidate {
+                demands: vec!["d_items".into()],
             }
         );
     }
