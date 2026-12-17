@@ -487,6 +487,7 @@ impl YuaiHost {
                         source,
                         query,
                         args,
+                        ..
                     } => (demand_id, false, source, query, args),
                     DemandOp::Unsubscribe { demand_id } => {
                         self.active_streams.remove(&demand_id);
