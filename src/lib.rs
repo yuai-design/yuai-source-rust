@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::mpsc::{self, Receiver, Sender};
+pub use yuai::codegen::{ContractSpec, TypeRef};
 pub use yuai::ir::Bundle;
 pub use yuai::protocol::{
     DemandKind, DemandOp, InputEvent, ListenerOp, OutputBatch, Patch, RenderedNode, Route, RouteOp,
@@ -13,12 +15,79 @@ pub use yuai_bridge::{
 
 pub type QueryFn = Box<dyn Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync>;
 pub type CommandFn = Box<dyn Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync>;
+pub type LiveStreamFn =
+    Box<dyn Fn(&BTreeMap<String, Value>, StreamSink) -> Result<SubscriptionGuard, String> + Send + Sync>;
+
+/// Thread-safe push handle passed to `SourceBinding::stream_live` producers.
+/// Calling `.replace`, `.append`, `.patch`, or `.delta` enqueues updates that
+/// `YuaiHost::drain_streams()` delivers into the VM as `InputEvent::StreamDelta`.
+#[derive(Clone)]
+pub struct StreamSink {
+    demand_id: String,
+    tx: Sender<(String, StreamDeliveryOp, Value)>,
+}
+
+impl StreamSink {
+    pub fn demand_id(&self) -> &str {
+        &self.demand_id
+    }
+
+    pub fn send(&self, op: StreamDeliveryOp, value: Value) -> bool {
+        self.tx.send((self.demand_id.clone(), op, value)).is_ok()
+    }
+
+    pub fn replace(&self, value: Value) -> bool {
+        self.send(StreamDeliveryOp::Replace, value)
+    }
+
+    pub fn append(&self, value: Value) -> bool {
+        self.send(StreamDeliveryOp::Append, value)
+    }
+
+    pub fn patch(&self, value: Value) -> bool {
+        self.send(StreamDeliveryOp::Patch, value)
+    }
+
+    pub fn delta(&self, value: Value) -> bool {
+        self.send(StreamDeliveryOp::Delta, value)
+    }
+}
+
+/// RAII teardown guard returned by `SourceBinding::stream_live`.
+/// Dropped automatically when the VM emits `DemandOp::Unsubscribe` or when `YuaiHost` is dropped.
+pub struct SubscriptionGuard {
+    on_drop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SubscriptionGuard {
+    pub fn new<F>(on_drop: F) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        Self {
+            on_drop: Some(Box::new(on_drop)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { on_drop: None }
+    }
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.on_drop.take() {
+            f();
+        }
+    }
+}
 
 /// External data source binding (queries, streams, commands) with zero UI toolkit coupling.
 #[derive(Default)]
 pub struct SourceBinding {
     pub queries: BTreeMap<String, QueryFn>,
     pub streams: BTreeMap<String, QueryFn>,
+    pub live_streams: BTreeMap<String, LiveStreamFn>,
     pub commands: BTreeMap<String, CommandFn>,
 }
 
@@ -43,6 +112,19 @@ impl SourceBinding {
         self
     }
 
+    /// Register a continuous push stream with a `StreamSink` and an RAII `SubscriptionGuard`
+    /// that is dropped automatically when the VM emits `DemandOp::Unsubscribe`.
+    pub fn stream_live<F>(mut self, name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(&BTreeMap<String, Value>, StreamSink) -> Result<SubscriptionGuard, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.live_streams.insert(name.into(), Box::new(f));
+        self
+    }
+
     pub fn command<F>(mut self, name: impl Into<String>, f: F) -> Self
     where
         F: Fn(&BTreeMap<String, Value>) -> Result<Value, String> + Send + Sync + 'static,
@@ -52,12 +134,147 @@ impl SourceBinding {
     }
 }
 
+/// Validate that every source, query, stream, and command declared in `bundle` has a matching
+/// handler registered in `sources`. Returns a list of missing bindings on failure.
+pub fn validate_sources(
+    bundle: &Bundle,
+    sources: &BTreeMap<String, SourceBinding>,
+) -> Result<(), Vec<String>> {
+    let mut missing = Vec::new();
+    for src in &bundle.sources {
+        let Some(binding) = sources.get(&src.name) else {
+            missing.push(format!("missing source `{}`", src.name));
+            continue;
+        };
+        for q in &src.queries {
+            if !binding.queries.contains_key(&q.name) {
+                missing.push(format!("missing query `{}.{}`", src.name, q.name));
+            }
+        }
+        for s in &src.streams {
+            if !binding.live_streams.contains_key(&s.name)
+                && !binding.streams.contains_key(&s.name)
+                && !binding.queries.contains_key(&s.name)
+            {
+                missing.push(format!("missing stream `{}.{}`", src.name, s.name));
+            }
+        }
+        for c in &src.commands {
+            if !binding.commands.contains_key(&c.name) {
+                missing.push(format!("missing command `{}.{}`", src.name, c.name));
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
+}
+
+/// Generate idiomatic typed Rust structs and source traits from a Yuai `ContractSpec`.
+pub fn generate_rust_traits(spec: &ContractSpec) -> String {
+    fn map_ty(ty: &TypeRef) -> String {
+        match ty {
+            TypeRef::Primitive { name } => match name.as_str() {
+                "String" | "ID" => "String".into(),
+                "Int" => "i64".into(),
+                "Float" => "f64".into(),
+                "Bool" => "bool".into(),
+                "Unit" => "()".into(),
+                _ => "yuai::value::Value".into(),
+            },
+            TypeRef::Schema { name } => name.clone(),
+            TypeRef::List { item } => format!("Vec<{}>", map_ty(item)),
+            TypeRef::Map { key, value } => {
+                format!("std::collections::BTreeMap<{}, {}>", map_ty(key), map_ty(value))
+            }
+            TypeRef::Option { item } => format!("Option<{}>", map_ty(item)),
+            TypeRef::Result { ok, err } => format!("Result<{}, {}>", map_ty(ok), map_ty(err)),
+            _ => "yuai::value::Value".into(),
+        }
+    }
+
+    let mut out = String::from("// Generated by yuai-source-rust from ContractSpec\n\n");
+    for schema in &spec.schemas {
+        out.push_str("#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]\n");
+        out.push_str(&format!("pub struct {} {{\n", schema.name));
+        for field in &schema.fields {
+            out.push_str(&format!("    pub {}: {},\n", field.name, map_ty(&field.ty)));
+        }
+        out.push_str("}\n\n");
+    }
+    for src in &spec.sources {
+        out.push_str(&format!("pub trait {}Source: Send + Sync {{\n", src.name));
+        for q in &src.queries {
+            let params: Vec<String> = q
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, map_ty(&p.ty)))
+                .collect();
+            let args = if params.is_empty() {
+                "&self".into()
+            } else {
+                format!("&self, {}", params.join(", "))
+            };
+            out.push_str(&format!(
+                "    fn {}({}) -> Result<{}, String>;\n",
+                q.name,
+                args,
+                map_ty(&q.returns)
+            ));
+        }
+        for s in &src.streams {
+            let params: Vec<String> = s
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, map_ty(&p.ty)))
+                .collect();
+            let args = if params.is_empty() {
+                "&self, sink: yuai_source_rust::StreamSink".into()
+            } else {
+                format!(
+                    "&self, {}, sink: yuai_source_rust::StreamSink",
+                    params.join(", ")
+                )
+            };
+            out.push_str(&format!(
+                "    fn {}({}) -> Result<yuai_source_rust::SubscriptionGuard, String>;\n",
+                s.name, args
+            ));
+        }
+        for c in &src.commands {
+            let params: Vec<String> = c
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, map_ty(&p.ty)))
+                .collect();
+            let args = if params.is_empty() {
+                "&self".into()
+            } else {
+                format!("&self, {}", params.join(", "))
+            };
+            out.push_str(&format!(
+                "    fn {}({}) -> {};\n",
+                c.name,
+                args,
+                map_ty(&c.returns)
+            ));
+        }
+        out.push_str("}\n\n");
+    }
+    out
+}
+
 /// Pure Rust source host driving a `yuai::vm::Vm` against registered external data sources.
 /// Any Rust UI target driver (e.g. `yuai-target-gpui`, TUI, server SSR) wraps or borrows this host.
 pub struct YuaiHost {
     pub vm: Vm,
     pub sources: BTreeMap<String, SourceBinding>,
     pub pending_routes: Vec<RouteOp>,
+    active_streams: BTreeMap<String, SubscriptionGuard>,
+    stream_tx: Sender<(String, StreamDeliveryOp, Value)>,
+    stream_rx: Receiver<(String, StreamDeliveryOp, Value)>,
 }
 
 impl YuaiHost {
@@ -68,13 +285,29 @@ impl YuaiHost {
         sources: BTreeMap<String, SourceBinding>,
     ) -> Self {
         let (vm, init_batch) = Vm::init_with_target(bundle, route, target);
+        let (stream_tx, stream_rx) = mpsc::channel();
         let mut host = Self {
             vm,
             sources,
             pending_routes: Vec::new(),
+            active_streams: BTreeMap::new(),
+            stream_tx,
+            stream_rx,
         };
         host.resolve_batch(init_batch);
         host
+    }
+
+    /// Like `YuaiHost::new`, but validates that every declared source, query, stream, and command
+    /// in `bundle` is registered in `sources` before initializing the VM.
+    pub fn new_checked(
+        bundle: Bundle,
+        route: Route,
+        target: Target,
+        sources: BTreeMap<String, SourceBinding>,
+    ) -> Result<Self, Vec<String>> {
+        validate_sources(&bundle, &sources)?;
+        Ok(Self::new(bundle, route, target, sources))
     }
 
     pub fn from_bundle_bytes(
@@ -118,6 +351,25 @@ impl YuaiHost {
             op,
             value,
         })
+    }
+
+    /// Drain all queued `StreamSink` pushes into the VM and return the combined `OutputBatch`.
+    pub fn drain_streams(&mut self) -> OutputBatch {
+        let mut combined = OutputBatch::default();
+        while let Ok((demand_id, op, value)) = self.stream_rx.try_recv() {
+            let batch = self.push_stream_delta(demand_id, op, value);
+            combined.patches.extend(batch.patches);
+            combined.listeners.extend(batch.listeners);
+            combined.routes.extend(batch.routes);
+            combined.demands.extend(batch.demands);
+            combined.commands.extend(batch.commands);
+        }
+        combined
+    }
+
+    /// Number of currently active `stream_live` subscriptions.
+    pub fn active_stream_count(&self) -> usize {
+        self.active_streams.len()
     }
 
     /// Push a `StreamDelta` to both the local VM and a `StreamHub`, returning `(OutputBatch, delivered_clients)`.
@@ -236,8 +488,43 @@ impl YuaiHost {
                         query,
                         args,
                     } => (demand_id, false, source, query, args),
-                    DemandOp::Unsubscribe { .. } => continue,
+                    DemandOp::Unsubscribe { demand_id } => {
+                        self.active_streams.remove(&demand_id);
+                        continue;
+                    }
                 };
+                if is_stream {
+                    if let Some(live_fn) = self
+                        .sources
+                        .get(&source)
+                        .and_then(|s| s.live_streams.get(&query))
+                    {
+                        let sink = StreamSink {
+                            demand_id: demand_id.clone(),
+                            tx: self.stream_tx.clone(),
+                        };
+                        match live_fn(&args, sink) {
+                            Ok(guard) => {
+                                self.active_streams.insert(demand_id, guard);
+                            }
+                            Err(e) => {
+                                let step = self.vm.dispatch(InputEvent::DataResult {
+                                    demand_id,
+                                    ok: false,
+                                    value: Value::String(e),
+                                });
+                                combined.patches.extend(step.patches);
+                                combined.listeners.extend(step.listeners);
+                                self.pending_routes.extend(step.routes.iter().cloned());
+                                combined.routes.extend(step.routes);
+                                next_commands.extend(step.commands);
+                                next_demands.extend(step.demands);
+                                progressed = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let handler = self.sources.get(&source).and_then(|s| {
                     if is_stream {
                         s.streams.get(&query).or_else(|| s.queries.get(&query))
@@ -541,5 +828,99 @@ component Main {
                 demands: vec!["d_items".into()],
             }
         );
+    }
+
+    #[test]
+    fn stream_live_teardown_validate_sources_and_rust_codegen() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let src = r#"
+type Task { id: ID, title: String }
+
+source Board {
+  query list() : List(Task)
+  stream ticks() : Int
+  command add(title: String) : Result(Unit, String) invalidates [list]
+}
+
+component Main {
+  signal live = true
+  signal ticks => Board.ticks()
+  signal list => Board.list()
+  render {
+    <Column>
+      <Button onClick={live = !live}>"Toggle"</Button>
+      {when list { Ready(items) => <Text>"count:#{items.len}"</Text> }}
+      {if live {
+        {when ticks {
+          Pending => <Text>"ticks:pending"</Text>
+          Ready(t) => <Text>"ticks:#{t}"</Text>
+        }}
+      } else {
+        <Text>"ticks:off"</Text>
+      }}
+    </Column>
+  }
+}
+"#;
+        let bundle = yuai::compiler::compile(src).expect("compile");
+
+        // 1. validate_sources fails fast on incomplete bindings
+        let empty = BTreeMap::new();
+        let err = validate_sources(&bundle, &empty).expect_err("must report missing Board");
+        assert!(err.iter().any(|m| m.contains("Board")), "{err:?}");
+
+        // 2. stream_live pushes via StreamSink and drops SubscriptionGuard on Unsubscribe
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_clone = stopped.clone();
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "Board".into(),
+            SourceBinding::new()
+                .query("list", |_| Ok(Value::List(vec![])))
+                .command("add", |_| Ok(Value::Null))
+                .stream_live("ticks", move |_args, sink| {
+                    sink.replace(Value::Int(7));
+                    let flag = stopped_clone.clone();
+                    Ok(SubscriptionGuard::new(move || {
+                        flag.store(true, Ordering::SeqCst);
+                    }))
+                }),
+        );
+
+        let mut host = YuaiHost::new_checked(bundle.clone(), Route::default(), Target::default(), sources)
+            .expect("validated host");
+        assert_eq!(host.active_stream_count(), 1);
+        let _ = host.drain_streams();
+        assert!(yuai::html::render_nodes_html(host.rendered()).contains("ticks:7"));
+
+        // Click Toggle -> live = false -> Unsubscribe drops SubscriptionGuard!
+        let btn_id = find_first_tag_id(host.rendered(), "Button").expect("toggle button");
+        let _ = host.send_user_event(btn_id, "click", Value::Null);
+        assert_eq!(host.active_stream_count(), 0);
+        assert!(stopped.load(Ordering::SeqCst), "SubscriptionGuard must run on Unsubscribe");
+
+        // 3. generate_rust_traits emits typed structs and trait methods
+        let spec = yuai::codegen::build_contract_spec(&bundle);
+        let rs = generate_rust_traits(&spec);
+        assert!(rs.contains("pub struct Task"), "{rs}");
+        assert!(rs.contains("pub trait BoardSource"), "{rs}");
+        assert!(rs.contains("fn ticks(&self, sink: yuai_source_rust::StreamSink)"), "{rs}");
+        assert!(rs.contains("fn add(&self, title: String)"), "{rs}");
+    }
+
+    fn find_first_tag_id(nodes: &[RenderedNode], tag: &str) -> Option<u32> {
+        for n in nodes {
+            if let RenderedNode::Element { id, tag: t, children, .. } = n {
+                if t == tag {
+                    return Some(*id);
+                }
+                if let Some(found) = find_first_tag_id(children, tag) {
+                    return Some(found);
+                }
+            }
+        }
+        None
     }
 }
