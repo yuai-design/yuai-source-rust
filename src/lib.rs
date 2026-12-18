@@ -650,6 +650,7 @@ mod tests {
     #[test]
     fn handoff_and_bridge_batch_roundtrip() {
         let src = r##"
+use generic.*
 source Greeter {
   query greeting(name: String) : String
   command rename(next: String) : Result(String, String) invalidates [greeting]
@@ -774,6 +775,7 @@ component Main {
     #[test]
     fn stream_hub_push_and_invalidate() {
         let src = r##"
+use generic.*
 source Feed {
   stream items() : List(String)
 }
@@ -839,6 +841,7 @@ component Main {
         let src = r#"
 type Task { id: ID, title: String }
 
+use generic.*
 source Board {
   query list() : List(Task)
   stream ticks() : Int
